@@ -258,6 +258,36 @@ class AutoExtractTest(unittest.TestCase):
         self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
         self.assertEqual(FakeLLM.seen, [])
 
+    def link(self, at: Path, to: Path, folder=False):
+        try:
+            at.symlink_to(to, target_is_directory=folder)
+        except OSError:
+            self.skipTest("this account cannot make symlinks")
+
+    def test_write_json_replaces_a_link_instead_of_writing_through_it(self):
+        outside = self.dir / "outside.txt"
+        outside.write_text("keep", encoding="utf-8")
+        bd = self.proj / ".responseboard"
+        bd.mkdir()
+        self.link(bd / "turn.json", outside)
+        self.link(bd / "turn.json.tmp", outside)  # the old fixed temp name
+        st.write_json(bd / "turn.json", {"a": 1})
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
+        self.assertFalse((bd / "turn.json").is_symlink())
+        self.assertEqual(st.read_json(bd / "turn.json"), {"a": 1})
+        self.assertEqual(sorted(p.name for p in bd.glob("turn.json.*.tmp")), [])
+
+    def test_a_linked_board_folder_is_left_alone(self):
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir()
+        self.link(self.proj / ".responseboard", elsewhere, folder=True)
+        self.config("instead")
+        self.hook("prompt")
+        self.hook("stop", stop_hook_active=False, transcript_path=self.transcript())
+        time.sleep(1)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual(FakeLLM.seen, [])
+
     def test_final_answer_is_the_text_after_the_last_tool(self):
         sys.path.insert(0, str(ROOT / "hooks"))
         import rb_hook

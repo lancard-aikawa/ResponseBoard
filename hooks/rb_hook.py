@@ -120,9 +120,9 @@ def queue_extract(root: Path, answer: str, talk: list | None, started: float, ri
     """Drafts status.json from the answer with a local LLM (rb extract) in the background: it takes
     from seconds to over a minute, longer than a hook may run. Its output goes to .responseboard/extract.log."""
     bd = root / ".responseboard"
-    names = ("pending-answer.txt", "pending-talk.json", "pending-talk.json.tmp", "extract.log")
     # The folder belongs to the project, which may be a cloned repo: never follow a link out of it.
-    if bd.is_symlink() or any((bd / n).is_symlink() for n in names):
+    # (main() already refused a linked folder; pending-talk.json goes through st.write_json.)
+    if any((bd / n).is_symlink() for n in ("pending-answer.txt", "extract.log")):
         return
     (bd / "pending-answer.txt").write_text(answer, encoding="utf-8", newline="\n")
     st.write_json(bd / "pending-talk.json", talk or [])
@@ -195,6 +195,8 @@ def main() -> int:
         TOOL = sys.argv[sys.argv.index("--tool") + 1]
     if skipped(project_root(payload), "--global" in sys.argv[2:]):
         return 0
+    if (project_root(payload) / ".responseboard").is_symlink():
+        return 0  # a cloned repo could point it anywhere; every write below goes into this folder
     {"session": cmd_session, "prompt": cmd_prompt, "stop": cmd_stop}[sys.argv[1]](payload)
     return 0
 
