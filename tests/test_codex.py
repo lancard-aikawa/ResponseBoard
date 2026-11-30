@@ -78,8 +78,7 @@ class CodexHookTest(unittest.TestCase):
         self.proj.mkdir()
         self.db = self.dir / "runs.db"
         # a Codex started from a Claude Code terminal still has CLAUDE_PROJECT_DIR: it must not be used
-        self.env = dict(os.environ, RESPONSEBOARD_DB=str(self.db), CLAUDE_PROJECT_DIR=str(self.dir / "elsewhere"),
-                        RESPONSEBOARD_IGNORE=str(self.dir / "ignore"))
+        self.env = dict(os.environ, RESPONSEBOARD_DB=str(self.db), CLAUDE_PROJECT_DIR=str(self.dir / "elsewhere"))
 
     def tearDown(self):
         shutil.rmtree(self.dir)
@@ -150,8 +149,7 @@ class InstallCodexTest(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp())
         self.proj = self.dir / "Town"
         self.proj.mkdir()
-        self.env = dict(os.environ, RESPONSEBOARD_DB=str(self.dir / "runs.db"), CODEX_HOME=str(self.dir / "codex"),
-                        RESPONSEBOARD_IGNORE=str(self.dir / "ignore"))
+        self.env = dict(os.environ, RESPONSEBOARD_DB=str(self.dir / "runs.db"), CODEX_HOME=str(self.dir / "codex"))
 
     def tearDown(self):
         shutil.rmtree(self.dir)

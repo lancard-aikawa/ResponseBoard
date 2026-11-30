@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 
 from . import status as st
+from . import store
 
 URL = "http://127.0.0.1:11434/v1"
 MODEL = "gemma4:e2b"
@@ -164,5 +165,32 @@ def draft(answer: str, prev: dict, project: dict, tool: str, url: str = URL, mod
     return d, warnings
 
 
+MODES = ("off", "after_block", "instead")
+MODE = "after_block"
+
+
+def config() -> dict:
+    """%USERPROFILE%/.responseboard/config.json, next to the history database. Hooks may not see the
+    user's environment variables, so the settings live in a file; the variables still win when set.
+
+      {"extract": "after_block", "llm_url": "http://127.0.0.1:11434/v1", "llm_model": "gemma4:e2b"}
+
+    extract: what a Stop hook does when status.json was not written this turn.
+      off          ask the LLM to write it (block once), nothing more
+      after_block  ask once; if it is still not written, draft it from the last answer (default)
+      instead      do not ask; draft it from the last answer right away
+    """
+    try:
+        d = json.loads((store.db_path().parent / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    mode = os.environ.get("RESPONSEBOARD_EXTRACT") or d.get("extract")
+    return {"extract": mode if mode in MODES else MODE,
+            "url": os.environ.get("RESPONSEBOARD_LLM_URL") or d.get("llm_url") or URL,
+            "model": os.environ.get("RESPONSEBOARD_LLM_MODEL") or d.get("llm_model") or MODEL}
+
+
 def settings() -> tuple[str, str]:
-    return os.environ.get("RESPONSEBOARD_LLM_URL") or URL, os.environ.get("RESPONSEBOARD_LLM_MODEL") or MODEL
+    c = config()
+    return c["url"], c["model"]

@@ -65,6 +65,29 @@ rb extract answer.md --no-record                           # status.json を書�
   qwen3:4b-instruct は速い（約 10 秒）が、「117 何件」のように余計な漢字が混ざり、「まだコミットしていない」を残したことに入れなかった。
   速くしたいなら、gemma4:e2b を llama.cpp（SSD から読み込み約 3.5 秒）で動かして `RESPONSEBOARD_LLM_URL` をそちらに向ける
 
+### 書き忘れを自動で補う
+
+Claude Code・Codex の Stop フックは、その回に `status.json` が書かれていないとき、最後の返事から `rb extract` で下書きを作れる。
+動き方は `%USERPROFILE%\.responseboard\config.json`（履歴のデータベースの隣）の `extract` で選ぶ。
+フックには利用者の環境変数が届かないことがあるので、設定はファイルに置く（`RESPONSEBOARD_EXTRACT` などの環境変数があればそちらが勝つ）。
+
+```json
+{"extract": "after_block", "llm_url": "http://127.0.0.1:11434/v1", "llm_model": "gemma4:e2b"}
+```
+
+| `extract` | 書かれていないとき |
+|---|---|
+| `after_block`（既定） | 一度止めて LLM に書かせる。それでも書かれなければ、最後の返事から下書きを作る |
+| `instead` | 止めずに、すぐ最後の返事から下書きを作る |
+| `off` | 一度止めて書かせるだけ（前の動き） |
+
+- 抜き出しは数十秒かかり、フックの待ち時間（10 秒）より長いので、裏で動かす。フックはすぐ返り、結果は少しあとにボードに出る。
+  様子は `.responseboard/extract.log`
+- 「最後の返事」は、Codex なら `last_assistant_message`、Claude Code なら記録ファイルの最後の道具の後の AI の発言。会話は今回の分を全部残す
+- 抜き出しの間に次の回が始まって `status.json` が書かれたら、それを上書きしない（下書きは捨てる）
+- 書いたが形が違う `status.json` は、抜き出しで上書きしない（一度止めて直させ、それでも駄目なら警告だけ）
+- ローカル LLM が動いていなければ、`extract.log` にそう書いて何もしない
+
 ## 入れる（Claude Code）
 
 ```

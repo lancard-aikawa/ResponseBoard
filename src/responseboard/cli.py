@@ -118,6 +118,14 @@ def cmd_record(args) -> int:
     return 0
 
 
+def file_state(path: Path) -> str:
+    """What a file looks like now, to tell later whether someone wrote it in between."""
+    try:
+        return f"{path.stat().st_mtime_ns}"
+    except FileNotFoundError:
+        return "absent"
+
+
 def cmd_extract(args) -> int:
     from . import extract
     root = Path(args.dir)
@@ -149,11 +157,22 @@ def cmd_extract(args) -> int:
         for e in errs:
             err(f"error: {e}")
         return 1
+    # run in the background by a hook: if the next turn wrote status.json meanwhile, that one wins
+    if args.guard and file_state(path) != args.guard:
+        err(f"error: {path} changed while the draft was being made; not written")
+        return 3
     st.write_json(path, d)
     if args.no_record:
         out(f"{MARK[d['run']['status']]} {d['run']['title']}  (written, not recorded)")
         return 0
-    errs, inserted = store.record_file(root, default_writer="extractor", talk=[{"role": "assistant", "text": answer}])
+    talk = [{"role": "assistant", "text": answer}]
+    if args.talk:
+        try:
+            talk = json.loads(Path(args.talk).read_text(encoding="utf-8")) or talk
+        except (OSError, ValueError) as e:
+            err(f"warning: {args.talk}: {e}; keeping only the answer as the talk")
+    errs, inserted = store.record_file(root, default_writer="extractor", talk=talk,
+                                       turn_started=args.turn_started, run_id=args.run_id)
     for e in errs:
         err(f"error: {e}")
     if errs:
@@ -275,6 +294,10 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--url", help="OpenAI-compatible endpoint (default: $RESPONSEBOARD_LLM_URL or Ollama)")
     ex.add_argument("--model", help="model name (default: $RESPONSEBOARD_LLM_MODEL or gemma4:e2b)")
     ex.add_argument("--no-record", action="store_true", help="only write status.json")
+    ex.add_argument("--talk", metavar="FILE", help="the turn's talk to save instead of the answer alone")
+    ex.add_argument("--turn-started", type=float, help=argparse.SUPPRESS)  # set by a hook: see store.stamp
+    ex.add_argument("--run-id", help=argparse.SUPPRESS)
+    ex.add_argument("--guard", help=argparse.SUPPRESS)  # file_state() of status.json when the hook queued this
     h = sub.add_parser("history", help="list recorded runs")
     h.add_argument("--all", action="store_true", help="all projects, not only this folder")
     h.add_argument("--status", choices=sorted(st.RUN_STATUS))

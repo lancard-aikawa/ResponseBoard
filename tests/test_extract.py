@@ -7,7 +7,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -126,6 +128,116 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("cannot reach the local LLM", p.stderr.decode("utf-8"))
         self.assertFalse(st.status_path(self.dir).exists())
+
+    def test_guard_keeps_a_file_written_meanwhile(self):
+        FakeLLM.reply = json.dumps({"status": "done", "title": "下書き"}, ensure_ascii=False)
+        st.write_json(st.status_path(self.dir), {"schema": st.SCHEMA_ID, "project": {"name": "p"}, "source": {"tool": "x"},
+                                                 "run": {"status": "done", "title": "次の回が書いた"}})
+        p = self.rb("extract", "--url", self.url, "--guard", "absent", stdin=ANSWER.encode("utf-8"))
+        self.assertEqual(p.returncode, 3)
+        self.assertEqual(st.read_json(st.status_path(self.dir))["run"]["title"], "次の回が書いた")
+
+
+class AutoExtractTest(unittest.TestCase):
+    """The Stop hook drafts status.json from the last answer when it was not written (extract.config)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), FakeLLM)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.proj = self.dir / "proj"
+        self.proj.mkdir()
+        self.env = dict(os.environ, RESPONSEBOARD_DB=str(self.dir / "runs.db"), CLAUDE_PROJECT_DIR=str(self.proj))
+        for k in ("RESPONSEBOARD_EXTRACT", "RESPONSEBOARD_LLM_URL", "RESPONSEBOARD_LLM_MODEL"):
+            self.env.pop(k, None)
+        FakeLLM.reply = json.dumps({"status": "done", "title": "ログイン画面を直した", "summary": "テスト 12 件が通った。"}, ensure_ascii=False)
+        FakeLLM.seen = []
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def config(self, mode):
+        (self.dir / "config.json").write_text(json.dumps({"extract": mode, "llm_url": f"http://127.0.0.1:{self.server.server_port}/v1",
+                                                          "llm_model": "fake"}), encoding="utf-8")
+
+    def hook(self, cmd, **payload):
+        p = subprocess.run([sys.executable, str(ROOT / "hooks" / "rb_hook.py"), cmd], input=json.dumps(payload).encode("utf-8"),
+                           capture_output=True, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        out = p.stdout.decode("ascii").strip()
+        return json.loads(out) if out else {}
+
+    def transcript(self):
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        rows = [{"type": "user", "timestamp": now, "message": {"role": "user", "content": "ログイン画面を直して"}},
+                {"type": "assistant", "timestamp": now, "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": "直します。"}, {"type": "tool_use", "name": "Bash", "input": {"command": "npm test"}}]}},
+                {"type": "assistant", "timestamp": now, "message": {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]}}]
+        f = self.dir / "t.jsonl"
+        f.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+        return str(f)
+
+    def recorded(self, wait=20.0):
+        end = time.time() + wait
+        while time.time() < end:
+            if (self.dir / "runs.db").exists():
+                con = sqlite3.connect(self.dir / "runs.db")
+                try:
+                    r = con.execute("SELECT r.written_by, r.title, t.talk_json FROM runs r JOIN run_talk t ON t.run_id = r.id").fetchone()
+                except sqlite3.OperationalError:
+                    r = None
+                finally:
+                    con.close()
+                if r:
+                    return r[0], r[1], json.loads(r[2])
+            time.sleep(0.2)
+        log = self.proj / ".responseboard" / "extract.log"
+        self.fail("nothing recorded; extract.log: " + (log.read_text(encoding="utf-8", errors="replace") if log.exists() else "none"))
+
+    def test_after_block_asks_first_then_drafts_from_the_last_answer(self):
+        self.config("after_block")
+        tr = self.transcript()
+        self.hook("prompt")
+        self.assertEqual(self.hook("stop", stop_hook_active=False, transcript_path=tr)["decision"], "block")
+        self.assertEqual(FakeLLM.seen, [])
+        out = self.hook("stop", stop_hook_active=True, transcript_path=tr)
+        self.assertIn("drafting", out["systemMessage"])
+        writer, title, talk = self.recorded()
+        self.assertEqual((writer, title), ("extractor", "ログイン画面を直した"))
+        self.assertEqual([i["role"] for i in talk], ["user", "assistant", "tool", "assistant"])  # the turn, not only the answer
+        self.assertIn(ANSWER, FakeLLM.seen[0][1]["messages"][1]["content"])
+        self.assertNotIn("直します。", FakeLLM.seen[0][1]["messages"][1]["content"])  # only the last answer is read
+
+    def test_instead_drafts_without_asking(self):
+        self.config("instead")
+        self.hook("prompt")
+        out = self.hook("stop", stop_hook_active=False, transcript_path=self.transcript())
+        self.assertNotIn("decision", out)
+        self.assertEqual(self.recorded()[0], "extractor")
+
+    def test_off_never_drafts(self):
+        self.config("off")
+        self.hook("prompt")
+        self.assertIn("not recorded", self.hook("stop", stop_hook_active=True, transcript_path=self.transcript())["systemMessage"])
+        time.sleep(1)
+        self.assertEqual(FakeLLM.seen, [])
+
+    def test_final_answer_is_the_text_after_the_last_tool(self):
+        sys.path.insert(0, str(ROOT / "hooks"))
+        import rb_hook
+        talk = [{"role": "user", "text": "u"}, {"role": "assistant", "text": "a1"}, {"role": "tool", "text": "t"},
+                {"role": "assistant", "text": "a2"}, {"role": "assistant", "text": "a3"}]
+        self.assertEqual(rb_hook.final_answer({}, talk), "a2\n\na3")
+        self.assertEqual(rb_hook.final_answer({"last_assistant_message": " codex "}, talk), "codex")
+        self.assertEqual(rb_hook.final_answer({}, [{"role": "user", "text": "u"}]), "")
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -33,6 +34,8 @@ sys.path.insert(0, str(RB_ROOT / "src"))
 import claude_transcript  # noqa: E402
 import codex_transcript  # noqa: E402
 from claude_rules import START, rules  # noqa: E402
+from responseboard import cli  # noqa: E402
+from responseboard import extract  # noqa: E402
 from responseboard import ignore  # noqa: E402
 from responseboard import status as st  # noqa: E402
 from responseboard import store  # noqa: E402
@@ -99,17 +102,39 @@ def cmd_prompt(payload: dict) -> None:
     st.write_json(bd / "turn.json", turn)
 
 
+def final_answer(payload: dict, talk: list | None) -> str:
+    """What the LLM said last: Codex gives it, otherwise the assistant lines after the last tool use."""
+    last = payload.get("last_assistant_message")
+    if isinstance(last, str) and last.strip():
+        return last.strip()
+    tail = []
+    for it in reversed(talk or []):
+        if it["role"] == "assistant":
+            tail.append(it["text"])
+        elif tail or it["role"] == "user":
+            break
+    return "\n\n".join(reversed(tail)).strip()
+
+
+def queue_extract(root: Path, answer: str, talk: list | None, started: float, rid: str) -> None:
+    """Drafts status.json from the answer with a local LLM (rb extract) in the background: it takes
+    from seconds to over a minute, longer than a hook may run. Its output goes to .responseboard/extract.log."""
+    bd = root / ".responseboard"
+    (bd / "pending-answer.txt").write_text(answer, encoding="utf-8", newline="\n")
+    st.write_json(bd / "pending-talk.json", talk or [])
+    cmd = [sys.executable, "-m", "responseboard", "--dir", str(root), "extract", str(bd / "pending-answer.txt"),
+           "--tool", TOOL, "--talk", str(bd / "pending-talk.json"), "--turn-started", str(started), "--run-id", rid,
+           "--guard", cli.file_state(st.status_path(root))]
+    flags = 0x00000008 | 0x00000200 | 0x08000000 if os.name == "nt" else 0  # detached, own group, no window
+    with open(bd / "extract.log", "ab") as log:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags, close_fds=True,
+                         env=dict(os.environ, PYTHONPATH=str(RB_ROOT / "src")), start_new_session=os.name != "nt")
+
+
 def cmd_stop(payload: dict) -> None:
     # Already asked once this turn: never ask again (no loop), but still record the fixed file.
     # Returning early here lost every run that had been sent back once (found 2026-10-21).
     again = bool(payload.get("stop_hook_active"))
-
-    def refuse(reason: str) -> None:
-        if again:
-            emit({"systemMessage": "ResponseBoard: status.json was not recorded. " + reason})
-        else:
-            block(how + reason)
-
     root = project_root(payload)
     turn = root / ".responseboard" / "turn.json"
     if not turn.exists():
@@ -117,21 +142,36 @@ def cmd_stop(payload: dict) -> None:
     tj = st.read_json(turn)
     started = float(tj.get("started_at") or 0)
     path = st.status_path(root)
+    # one id per turn: a second Stop in the same turn (after a fix) replaces that run instead of adding one
+    rid = tj.get("run_id") or store.new_id()
+    talk = TOOLS[TOOL]["talk"](payload["transcript_path"], started, root) if payload.get("transcript_path") else None
+    if not talk and TOOL == "codex":
+        talk = [{"role": r, "text": t} for r, t in (("user", tj.get("prompt")), ("assistant", payload.get("last_assistant_message")))
+                if isinstance(t, str) and t.strip()] or None
     how = ("Before finishing, write .responseboard/status.json for this turn "
            f"(shape: {RB_ROOT / 'schema' / 'status.schema.json'}, example: {RB_ROOT / 'samples' / 'status.sample.json'}; "
            "rules in CLAUDE.md or given at session start). ").replace("\\", "/")
+
+    def refuse(reason: str, unwritten: bool = False) -> None:
+        # not written at all this turn: a local LLM can draft it from the last answer (extract.config)
+        mode = extract.config()["extract"]
+        answer = final_answer(payload, talk) if unwritten else ""
+        if answer and (mode == "instead" or (mode == "after_block" and again)):
+            queue_extract(root, answer, talk, started, rid)
+            st.write_json(turn, {**tj, "run_id": rid})
+            return emit({"systemMessage": "ResponseBoard: status.json was not written, so a local LLM is drafting it "
+                                          "from the last answer (see .responseboard/extract.log)."})
+        if again:
+            emit({"systemMessage": "ResponseBoard: status.json was not recorded. " + reason})
+        else:
+            block(how + reason)
+
     if not path.exists():
-        return refuse("The file does not exist yet.")
+        return refuse("The file does not exist yet.", unwritten=True)
     # 2 s slack: on Windows the file time and time.time() can disagree by a few ms to a tick.
     if path.stat().st_mtime < started - 2:
-        return refuse("The file was not updated during this turn.")
-    # one id per turn: a second Stop in the same turn (after a fix) replaces that run instead of adding one
-    rid = tj.get("run_id") or store.new_id()
+        return refuse("The file was not updated during this turn.", unwritten=True)
     try:
-        talk = TOOLS[TOOL]["talk"](payload["transcript_path"], started, root) if payload.get("transcript_path") else None
-        if not talk and TOOL == "codex":
-            talk = [{"role": r, "text": t} for r, t in (("user", tj.get("prompt")), ("assistant", payload.get("last_assistant_message")))
-                    if isinstance(t, str) and t.strip()] or None
         errs, _ = store.record_file(root, default_writer="llm", talk=talk, turn_started=started, run_id=rid)
         if not errs and tj.get("run_id") != rid:
             st.write_json(turn, {**tj, "run_id": rid})
