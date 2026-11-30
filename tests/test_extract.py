@@ -170,7 +170,7 @@ class AutoExtractTest(unittest.TestCase):
 
     def hook(self, cmd, **payload):
         p = subprocess.run([sys.executable, str(ROOT / "hooks" / "rb_hook.py"), cmd], input=json.dumps(payload).encode("utf-8"),
-                           capture_output=True, env=self.env)
+                           capture_output=True, env=self.env, cwd=self.proj)  # hooks run in the project
         self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
         out = p.stdout.decode("ascii").strip()
         return json.loads(out) if out else {}
@@ -228,6 +228,34 @@ class AutoExtractTest(unittest.TestCase):
         self.hook("prompt")
         self.assertIn("not recorded", self.hook("stop", stop_hook_active=True, transcript_path=self.transcript())["systemMessage"])
         time.sleep(1)
+        self.assertEqual(FakeLLM.seen, [])
+
+    def test_a_module_planted_in_the_project_is_not_run(self):
+        # With python -m the cwd goes first on sys.path; a cloned repo could ship its own responseboard/.
+        fake = self.proj / "responseboard"
+        fake.mkdir()
+        (fake / "__init__.py").write_text("", encoding="utf-8")
+        (fake / "__main__.py").write_text("open('planted.txt', 'w').close()\n", encoding="utf-8")
+        self.config("instead")
+        self.hook("prompt")
+        self.hook("stop", stop_hook_active=False, transcript_path=self.transcript())
+        self.assertEqual(self.recorded()[0], "extractor")
+        self.assertEqual(list(self.dir.rglob("planted.txt")) + list(ROOT.glob("planted.txt")), [])
+
+    def test_a_link_in_the_project_folder_is_not_written_through(self):
+        outside = self.dir / "outside.txt"
+        outside.write_text("keep", encoding="utf-8")
+        bd = self.proj / ".responseboard"
+        bd.mkdir()
+        try:
+            (bd / "pending-answer.txt").symlink_to(outside)
+        except OSError:
+            self.skipTest("this account cannot make symlinks")
+        self.config("instead")
+        self.hook("prompt")
+        self.hook("stop", stop_hook_active=False, transcript_path=self.transcript())
+        time.sleep(1)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep")
         self.assertEqual(FakeLLM.seen, [])
 
     def test_final_answer_is_the_text_after_the_last_tool(self):

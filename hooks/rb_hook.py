@@ -120,6 +120,10 @@ def queue_extract(root: Path, answer: str, talk: list | None, started: float, ri
     """Drafts status.json from the answer with a local LLM (rb extract) in the background: it takes
     from seconds to over a minute, longer than a hook may run. Its output goes to .responseboard/extract.log."""
     bd = root / ".responseboard"
+    names = ("pending-answer.txt", "pending-talk.json", "pending-talk.json.tmp", "extract.log")
+    # The folder belongs to the project, which may be a cloned repo: never follow a link out of it.
+    if bd.is_symlink() or any((bd / n).is_symlink() for n in names):
+        return
     (bd / "pending-answer.txt").write_text(answer, encoding="utf-8", newline="\n")
     st.write_json(bd / "pending-talk.json", talk or [])
     cmd = [sys.executable, "-m", "responseboard", "--dir", str(root), "extract", str(bd / "pending-answer.txt"),
@@ -128,6 +132,7 @@ def queue_extract(root: Path, answer: str, talk: list | None, started: float, ri
     flags = 0x00000008 | 0x00000200 | 0x08000000 if os.name == "nt" else 0  # detached, own group, no window
     with open(bd / "extract.log", "ab") as log:
         subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=flags, close_fds=True,
+                         cwd=str(RB_ROOT),  # with -m the cwd goes first on sys.path; keep the project's out
                          env=dict(os.environ, PYTHONPATH=str(RB_ROOT / "src")), start_new_session=os.name != "nt")
 
 
